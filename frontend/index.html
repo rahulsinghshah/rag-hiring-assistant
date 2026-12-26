@@ -4,69 +4,291 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>RAG Hiring Assistant</title>
-    <!-- Google Fonts -->
+    <title>Aurelia &amp; Co. — Executive Talent Dossier</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link
+        href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500;1,600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+        rel="stylesheet">
     <link rel="stylesheet" href="/static/style.css">
 </head>
 
 <body>
-    <div class="glass-background">
-        <div class="blob blob-1"></div>
-        <div class="blob blob-2"></div>
-        <div class="blob blob-3"></div>
-    </div>
+    <div class="paper-grain" aria-hidden="true"></div>
 
-    <div class="container">
-        <header>
-            <h1>RAG Hiring <span class="gradient-text">Assistant</span></h1>
-            <p>Upload temporary resumes and discover the best candidates instantly using powerful AI.</p>
+    <div class="page-shell">
+        <!-- Editorial Masthead -->
+        <header class="masthead">
+            <div class="masthead-rule">
+                <span>EST. MMXXVI</span>
+                <span class="ornament">&#10022;</span>
+                <span>EXECUTIVE TALENT ADVISORY</span>
+            </div>
+            <h1>The Candidate <span class="serif-italic">Dossier</span></h1>
+            <p class="masthead-sub">
+                Precision hybrid retrieval &amp; structured credential screening for curated shortlists of 25+ resumes.
+            </p>
         </header>
 
-        <main class="main-card glass-panel">
-            <form id="analyze-form">
-                <div class="form-group">
-                    <label for="query">Job Requirement</label>
-                    <textarea id="query" name="query"
-                        placeholder="e.g. Looking for a Python Developer with 3+ years of experience and knowledge of Django"
-                        required></textarea>
+        <!-- Screening Intake Panel -->
+        <section class="dossier-panel" aria-label="Candidate Screening Intake">
+            <div class="panel-header-row">
+                <div>
+                    <span class="eyebrow">I. Mandate &amp; Intake</span>
+                    <h2 class="panel-title">Define Role Criteria &amp; Candidate Pool</h2>
                 </div>
+                <div class="source-tabs" role="tablist" aria-label="Resume Source Mode">
+                    <button type="button" class="source-tab active" id="tab-upload" role="tab" aria-selected="true">
+                        Upload Batch (25+)
+                    </button>
+                    <button type="button" class="source-tab" id="tab-library" role="tab" aria-selected="false">
+                        Built-In Archive <span class="tab-count" id="library-count-pill">...</span>
+                    </button>
+                </div>
+            </div>
 
-                <div class="form-group">
-                    <label>Upload Candidates (Resumes)</label>
-                    <div class="file-drop-area" id="drop-area">
-                        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="upload-icon">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                            <polyline points="17 8 12 3 7 8"></polyline>
-                            <line x1="12" y1="3" x2="12" y2="15"></line>
-                        </svg>
-                        <p>Drag & drop resumes here or <span class="browse-link">browse files</span></p>
-                        <input type="file" id="file-input" name="files" multiple accept=".pdf, .txt, .docx, .doc"
-                            required>
+            <form id="analyze-form" novalidate>
+                <!-- Job Requirement Prompt -->
+                <div class="field-block">
+                    <div class="field-label-row">
+                        <label for="query">Position Mandate / Search Prompt</label>
+                        <span class="field-hint">Natural language role, stack, and seniority</span>
+                    </div>
+                    <textarea id="query" name="query"
+                        placeholder="e.g. Senior QA Automation Engineer with 2+ years experience in Selenium, Manual Testing, SQL, and Regression Testing..."
+                        required></textarea>
+
+                    <div class="preset-row" aria-label="Quick Role Presets">
+                        <span class="preset-caption">Mandate Presets:</span>
+                        <button type="button" class="preset-chip"
+                            data-prompt="Automation QA Engineer with 2+ years experience in Selenium, Manual Testing, SQL, and TestNG"
+                            data-exp="2" data-skills="selenium, manual testing, sql">
+                            Automation QA &middot; 2+ yrs
+                        </button>
+                        <button type="button" class="preset-chip"
+                            data-prompt="Manual Software Testing and Regression Testing engineer with 1+ year experience and RDBMS SQL"
+                            data-exp="1" data-skills="manual testing, sql">
+                            Manual QA &middot; 1+ yr
+                        </button>
+                        <button type="button" class="preset-chip"
+                            data-prompt="Python Backend Developer with FastAPI, Django, PostgreSQL, Docker, and 2+ years experience"
+                            data-exp="2" data-skills="python, sql">
+                            Python Backend &middot; 2+ yrs
+                        </button>
+                        <button type="button" class="preset-chip"
+                            data-prompt="Software Testing fresher with knowledge of RDBMS, Java, HTML, and QA fundamentals"
+                            data-exp="0" data-skills="qa">
+                            Fresher QA &middot; Entry
+                        </button>
                     </div>
                 </div>
 
-                <div id="file-list" class="file-list"></div>
+                <!-- Screening Constraints -->
+                <div class="constraints-grid">
+                    <div class="field-block">
+                        <label for="min-exp">Minimum Experience (Yrs)</label>
+                        <input type="number" id="min-exp" name="min_experience" min="0" max="40" step="0.5"
+                            placeholder="Any (e.g. 2)">
+                    </div>
 
-                <button type="submit" id="submit-btn" class="glow-btn">
-                    <span class="btn-text">Analyze Candidates</span>
-                    <span class="spinner" style="display: none;"></span>
-                </button>
+                    <div class="field-block">
+                        <label for="required-skills">Must-Have Skills (Comma-Separated)</label>
+                        <input type="text" id="required-skills" name="skills"
+                            placeholder="e.g. python, selenium, sql">
+                    </div>
+
+                    <div class="field-block">
+                        <label for="skill-mode">Skill Constraint</label>
+                        <select id="skill-mode" name="skill_mode">
+                            <option value="any" selected>Match Any Listed Skill</option>
+                            <option value="all">Require All Listed Skills</option>
+                        </select>
+                    </div>
+
+                    <div class="field-block">
+                        <label for="top-k">Shortlist Display Limit</label>
+                        <select id="top-k" name="top_k">
+                            <option value="5">Top 5 Candidates</option>
+                            <option value="10">Top 10 Candidates</option>
+                            <option value="25" selected>Top 25 Candidates</option>
+                            <option value="100">All Screened (Up to 100)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Upload Drop Zone (Visible in Upload Mode) -->
+                <div class="field-block" id="upload-panel">
+                    <div class="field-label-row">
+                        <label>Candidate Resume Vault <span class="count-badge" id="queue-count-badge">0 files queued</span></label>
+                        <div class="queue-actions">
+                            <span class="format-summary" id="queue-format-summary">Supports .pdf, .doc, .docx, .txt &mdash; 25+ batch ready</span>
+                            <button type="button" class="text-btn hidden" id="clear-files-btn">Clear Vault</button>
+                        </div>
+                    </div>
+
+                    <div class="drop-vault" id="drop-area">
+                        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="vault-icon">
+                            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                            <polyline points="14 2 14 8 20 8"></polyline>
+                            <line x1="12" y1="18" x2="12" y2="12"></line>
+                            <polyline points="9 15 12 12 15 15"></polyline>
+                        </svg>
+                        <p class="vault-primary">Drop 25+ candidate resumes here, or <span class="vault-link">browse files</span></p>
+                        <p class="vault-secondary">Add multiple batches sequentially &bull; Duplicate filenames auto-preserved</p>
+                        <input type="file" id="file-input" name="files" multiple accept=".pdf,.txt,.docx,.doc">
+                    </div>
+
+                    <!-- Compact Manifest for 25+ files -->
+                    <div id="manifest-wrapper" class="manifest-wrapper hidden">
+                        <div class="manifest-toolbar">
+                            <input type="text" id="manifest-search" class="manifest-search"
+                                placeholder="Filter queued filenames...">
+                            <span class="manifest-size" id="manifest-total-size">0 KB</span>
+                        </div>
+                        <div id="file-list" class="manifest-grid"></div>
+                    </div>
+                </div>
+
+                <!-- Built-In Library Notice (Visible in Library Mode) -->
+                <div class="library-banner hidden" id="library-panel">
+                    <div class="library-banner-inner">
+                        <div>
+                            <strong>Built-In Archive Mode Active</strong>
+                            <p>Screens the pre-indexed sample resumes stored on the server (<code>data/</code>) using your prompt and filters below &mdash; ideal for instant evaluation.</p>
+                        </div>
+                        <span class="heritage-seal">Archive Ready</span>
+                    </div>
+                </div>
+
+                <div class="submit-row">
+                    <div id="form-error" class="form-error hidden" role="alert"></div>
+                    <button type="submit" id="submit-btn" class="primary-btn">
+                        <span class="btn-text">Evaluate &amp; Rank Candidates</span>
+                        <span class="spinner hidden" aria-hidden="true"></span>
+                    </button>
+                </div>
             </form>
-        </main>
-
-        <section id="results-section" class="results-section hidden">
-            <h2 class="results-title">Analysis <span class="gradient-text">Results</span></h2>
-            <div id="results-container" class="results-container">
-                <!-- Results injected here -->
-            </div>
-            <div id="conclusion-container" class="conclusion-container glass-panel hidden">
-                <!-- Conclusion injected here -->
-            </div>
         </section>
+
+        <!-- Results & Live Filter Workbench -->
+        <section id="results-section" class="results-section hidden" aria-label="Screened Candidate Results">
+            <div class="section-divider">
+                <span>II. Evaluation &amp; Shortlist</span>
+            </div>
+
+            <!-- KPI Strip -->
+            <div class="kpi-strip" id="kpi-strip">
+                <div class="kpi-card">
+                    <span class="kpi-label">Screened Pool</span>
+                    <span class="kpi-value" id="kpi-screened">0</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">Matching Filters</span>
+                    <span class="kpi-value" id="kpi-matched">0</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">Top Match Score</span>
+                    <span class="kpi-value" id="kpi-top-score">0%</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">Avg Experience</span>
+                    <span class="kpi-value" id="kpi-avg-exp">0 yrs</span>
+                </div>
+            </div>
+
+            <!-- Parse warning banner if any files failed -->
+            <div id="parse-warning" class="parse-warning hidden"></div>
+
+            <!-- Executive Brief -->
+            <div id="conclusion-container" class="executive-brief hidden"></div>
+
+            <!-- Interactive Live Filter & Sort Workbench -->
+            <div class="filter-workbench">
+                <div class="workbench-top">
+                    <div>
+                        <h3 class="workbench-title">Refine Shortlist</h3>
+                        <p class="workbench-sub">Filter &amp; re-order screened dossiers in real time</p>
+                    </div>
+                    <div class="workbench-actions">
+                        <button type="button" class="secondary-btn" id="reset-filters-btn">Reset Filters</button>
+                        <button type="button" class="secondary-btn accent-outline" id="export-csv-btn">Export Shortlist (.csv)</button>
+                    </div>
+                </div>
+
+                <div class="workbench-controls">
+                    <div class="filter-control">
+                        <label for="live-search">Search Name / Excerpt</label>
+                        <input type="text" id="live-search" placeholder="Keyword or filename...">
+                    </div>
+                    <div class="filter-control">
+                        <label for="live-min-exp">Min Experience (Yrs)</label>
+                        <input type="number" id="live-min-exp" min="0" max="40" step="0.5" placeholder="0">
+                    </div>
+                    <div class="filter-control">
+                        <label for="live-min-score">Min Score (%)</label>
+                        <select id="live-min-score">
+                            <option value="0">Any Score</option>
+                            <option value="40">&ge; 40%</option>
+                            <option value="55">&ge; 55%</option>
+                            <option value="70">&ge; 70%</option>
+                            <option value="85">&ge; 85%</option>
+                        </select>
+                    </div>
+                    <div class="filter-control">
+                        <label for="live-format">File Format</label>
+                        <select id="live-format">
+                            <option value="all">All Formats</option>
+                            <option value="pdf">PDF (.pdf)</option>
+                            <option value="doc">Legacy Word (.doc)</option>
+                            <option value="docx">Word (.docx)</option>
+                            <option value="txt">Text (.txt)</option>
+                        </select>
+                    </div>
+                    <div class="filter-control">
+                        <label for="live-sort">Sort Order</label>
+                        <select id="live-sort">
+                            <option value="final_score">Overall Match Score</option>
+                            <option value="candidate_experience">Experience (High &rarr; Low)</option>
+                            <option value="skill_match_pct">Skill Coverage %</option>
+                            <option value="semantic_pct">Semantic Fit %</option>
+                        </select>
+                    </div>
+                    <div class="filter-control">
+                        <label for="live-limit">Show Top</label>
+                        <select id="live-limit">
+                            <option value="5">Top 5</option>
+                            <option value="10">Top 10</option>
+                            <option value="25" selected>Top 25</option>
+                            <option value="999">All Matches</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="workbench-toggles">
+                    <label class="checkbox-pill">
+                        <input type="checkbox" id="filter-exact-skills">
+                        <span>Zero Missing Prompt Skills</span>
+                    </label>
+                    <label class="checkbox-pill">
+                        <input type="checkbox" id="filter-meets-exp">
+                        <span>Meets Experience Target</span>
+                    </label>
+                </div>
+
+                <div id="skill-filter-bar" class="skill-filter-bar hidden">
+                    <span class="skill-filter-label">Filter by Detected Skills:</span>
+                    <div id="skill-chips-container" class="skill-chips-container"></div>
+                </div>
+            </div>
+
+            <!-- Candidate Cards -->
+            <div id="results-container" class="results-container"></div>
+        </section>
+
+        <footer class="site-footer">
+            <span>Aurelia Talent Advisory &bull; Hybrid Semantic &amp; Structured Screening Engine</span>
+        </footer>
     </div>
 
     <script src="/static/script.js"></script>

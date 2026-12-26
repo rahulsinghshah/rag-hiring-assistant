@@ -1,277 +1,831 @@
+import gc
 import os
-import faiss
 import re
-from sentence_transformers import SentenceTransformer
+import shutil
+import struct
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
-from langchain_community.document_loaders import (
-    PyPDFLoader,
-    TextLoader,
-    UnstructuredWordDocumentLoader
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+import faiss
+import numpy as np
+from pypdf import PdfReader
+
+MODEL_REPO_ID = "sentence-transformers/all-MiniLM-L6-v2"
+_EMBEDDER_LOCK = threading.Lock()
+_EMBEDDER = None
+
+
+@dataclass
+class ResumeDocument:
+    page_content: str
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+class _OnnxMiniLMEmbedder:
+    """Low-memory CPU embedder using ONNX Runtime + HuggingFace tokenizers."""
+
+    def __init__(self, repo_id: str = MODEL_REPO_ID):
+        import onnxruntime as ort
+        from huggingface_hub import hf_hub_download
+        from tokenizers import Tokenizer
+
+        tok_path = hf_hub_download(repo_id, "tokenizer.json")
+        self.tokenizer = Tokenizer.from_file(tok_path)
+        self.tokenizer.enable_truncation(max_length=256)
+        self.tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.enable_mem_pattern = False
+        opts.enable_cpu_mem_arena = False
+
+        # Prefer ~23MB quantized INT8 model; fall back to standard FP32 ONNX if needed
+        try:
+            model_path = hf_hub_download(repo_id, "onnx/model_quint8_avx2.onnx")
+            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        except Exception:
+            model_path = hf_hub_download(repo_id, "onnx/model.onnx")
+            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+
+        self.input_names = {inp.name for inp in self.session.get_inputs()}
+
+    def encode(self, texts: List[str], batch_size: int = 16, normalize_embeddings: bool = True) -> np.ndarray:
+        if not texts:
+            return np.empty((0, 384), dtype=np.float32)
+
+        all_embeddings: List[np.ndarray] = []
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start : start + batch_size]
+            encodings = self.tokenizer.encode_batch(batch)
+            input_ids = np.array([e.ids for e in encodings], dtype=np.int64)
+            attention_mask = np.array([e.attention_mask for e in encodings], dtype=np.int64)
+
+            feed: Dict[str, np.ndarray] = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+            }
+            if "token_type_ids" in self.input_names:
+                feed["token_type_ids"] = np.array([e.type_ids for e in encodings], dtype=np.int64)
+
+            token_embeddings = self.session.run(None, feed)[0]
+            mask = np.expand_dims(attention_mask, axis=-1).astype(np.float32)
+            pooled = (token_embeddings * mask).sum(axis=1) / np.clip(mask.sum(axis=1), a_min=1e-9, a_max=None)
+
+            if normalize_embeddings:
+                norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+                pooled = pooled / np.clip(norms, a_min=1e-12, a_max=None)
+
+            all_embeddings.append(pooled.astype(np.float32))
+
+        return np.vstack(all_embeddings)
+
+
+class _TorchMiniLMEmbedder:
+    """Fallback embedder when sentence-transformers is installed locally without onnxruntime."""
+
+    def __init__(self, repo_id: str = MODEL_REPO_ID):
+        import torch
+        from sentence_transformers import SentenceTransformer
+
+        torch.set_num_threads(1)
+        self._torch = torch
+        self._model = SentenceTransformer(repo_id)
+
+    def encode(self, texts: List[str], batch_size: int = 16, normalize_embeddings: bool = True) -> np.ndarray:
+        with self._torch.inference_mode():
+            emb = self._model.encode(
+                texts,
+                normalize_embeddings=normalize_embeddings,
+                batch_size=batch_size,
+                show_progress_bar=False,
+            )
+        return np.asarray(emb, dtype=np.float32)
+
+
+def get_embedder():
+    """Thread-safe lazy singleton for the embedding model."""
+    global _EMBEDDER
+    if _EMBEDDER is not None:
+        return _EMBEDDER
+    with _EMBEDDER_LOCK:
+        if _EMBEDDER is None:
+            try:
+                import onnxruntime  # noqa: F401
+                _EMBEDDER = _OnnxMiniLMEmbedder(MODEL_REPO_ID)
+            except ImportError:
+                _EMBEDDER = _TorchMiniLMEmbedder(MODEL_REPO_ID)
+    return _EMBEDDER
+
+
+# Canonical skill -> regex patterns (word-boundary safe)
+SKILL_PATTERNS: Dict[str, List[str]] = {
+    "python": [r"\bpython\b"],
+    "java": [r"\bjava\b(?!\s*script)"],
+    "javascript": [r"\bjavascript\b", r"\bjs\b"],
+    "typescript": [r"\btypescript\b", r"\bts\b"],
+    "c++": [r"(?<!\w)c\+\+(?!\w)"],
+    "c#": [r"(?<!\w)c#(?!\w)", r"\bc\s*sharp\b"],
+    ".net": [r"(?<!\w)\.net\b", r"\basp\.net\b", r"\bdotnet\b"],
+    "go": [r"\bgolang\b"],
+    "php": [r"\bphp\b"],
+    "ruby": [r"\bruby\b"],
+    "html": [r"\bhtml5?\b"],
+    "css": [r"\bcss3?\b", r"\bsass\b", r"\bscss\b", r"\btailwind\b"],
+    "react": [r"\breact(?:\.js|js)?\b"],
+    "angular": [r"\bangular(?:\.js|js)?\b"],
+    "vue": [r"\bvue(?:\.js|js)?\b"],
+    "node.js": [r"\bnode(?:\.js|js)?\b", r"\bexpress(?:\.js|js)?\b"],
+    "django": [r"\bdjango\b"],
+    "flask": [r"\bflask\b"],
+    "fastapi": [r"\bfastapi\b"],
+    "spring boot": [r"\bspring\s*boot\b", r"\bspring\s*mvc\b"],
+    "manual testing": [r"\bmanual\s+testing\b", r"\bfunctional\s+testing\b", r"\bblack\s*box\s+testing\b"],
+    "automation testing": [r"\bautomation\s+testing\b", r"\btest\s+automation\b", r"\bautomated\s+testing\b"],
+    "selenium": [r"\bselenium\b", r"\bwebdriver\b"],
+    "playwright": [r"\bplaywright\b"],
+    "cypress": [r"\bcypress\b"],
+    "appium": [r"\bappium\b"],
+    "testng": [r"\btestng\b"],
+    "junit": [r"\bjunit\b"],
+    "cucumber": [r"\bcucumber\b", r"\bbdd\b"],
+    "jmeter": [r"\bjmeter\b", r"\bload\s+testing\b", r"\bperformance\s+testing\b"],
+    "postman": [r"\bpostman\b"],
+    "api testing": [r"\bapi\s+testing\b", r"\bsoap\s*ui\b", r"\brest\s*assured\b"],
+    "regression testing": [r"\bregression\s+testing\b", r"\bsmoke\s+testing\b", r"\bsanity\s+testing\b"],
+    "jira": [r"\bjira\b", r"\bbugzilla\b", r"\bqc\b", r"\balm\b"],
+    "qa": [r"\bqa\b", r"\bquality\s+assurance\b", r"\bsdet\b", r"\bsoftware\s+test(?:ing)?\b"],
+    "sql": [r"\bsql\b", r"\btsql\b", r"\bpl/sql\b", r"\bplsql\b"],
+    "rdbms": [r"\brdbms\b", r"\bdatabase\s+management\b"],
+    "mysql": [r"\bmysql\b"],
+    "postgresql": [r"\bpostgres(?:ql)?\b"],
+    "oracle": [r"\boracle\b"],
+    "mongodb": [r"\bmongodb\b"],
+    "pandas": [r"\bpandas\b"],
+    "numpy": [r"\bnumpy\b"],
+    "scikit-learn": [r"\bscikit-learn\b", r"\bsklearn\b"],
+    "tensorflow": [r"\btensorflow\b", r"\bkeras\b"],
+    "pytorch": [r"\bpytorch\b"],
+    "machine learning": [r"\bmachine\s+learning\b", r"\bdeep\s+learning\b", r"\bnlp\b", r"\brag\b", r"\bllm\b"],
+    "data analysis": [r"\bdata\s+analysis\b", r"\bdata\s+analytics\b", r"\bpower\s*bi\b", r"\btableau\b"],
+    "excel": [r"\bms\s*excel\b", r"\bmicrosoft\s*excel\b", r"\bexcel\b"],
+    "aws": [r"\baws\b", r"\bamazon\s+web\s+services\b"],
+    "azure": [r"\bazure\b"],
+    "gcp": [r"\bgcp\b", r"\bgoogle\s+cloud\b"],
+    "docker": [r"\bdocker\b"],
+    "kubernetes": [r"\bkubernetes\b", r"\bk8s\b"],
+    "ci/cd": [r"\bci/cd\b", r"\bjenkins\b", r"\bgithub\s+actions\b", r"\bgitlab\s+ci\b"],
+    "git": [r"\bgit\b", r"\bgithub\b", r"\bgitlab\b", r"\bbitbucket\b"],
+    "linux": [r"\blinux\b", r"\bubuntu\b", r"\bred\s*hat\b", r"\bshell\s+script(?:ing)?\b"],
+    "windows admin": [r"\bwindows\s+admin(?:istrator|istration)?\b", r"\bactive\s+directory\b", r"\bwindows\s+server\b"],
+    "networking": [r"\btcp/ip\b", r"\bdns\b", r"\bdhcp\b", r"\bnetworking\b"],
+    "rest api": [r"\brest\s*api\b", r"\brestful\b", r"\bmicroservices\b"],
+    "agile": [r"\bagile\b", r"\bscrum\b", r"\bsdcl\b", r"\bsdlc\b", r"\bstlc\b"],
+}
+
+COMPILED_SKILL_PATTERNS: Dict[str, List[re.Pattern]] = {
+    skill: [re.compile(pat, re.IGNORECASE) for pat in patterns]
+    for skill, patterns in SKILL_PATTERNS.items()
+}
+
+SKILL_ALIASES: Dict[str, str] = {
+    "js": "javascript",
+    "ts": "typescript",
+    "reactjs": "react",
+    "react.js": "react",
+    "angularjs": "angular",
+    "vuejs": "vue",
+    "node": "node.js",
+    "nodejs": "node.js",
+    "postgres": "postgresql",
+    "k8s": "kubernetes",
+    "ml": "machine learning",
+    "ai": "machine learning",
+    "testing": "qa",
+    "software testing": "qa",
+    "quality assurance": "qa",
+    "sdet": "qa",
+    "jenkins": "ci/cd",
+    "webdriver": "selenium",
+    "soapui": "api testing",
+    "rest assured": "api testing",
+    "power bi": "data analysis",
+    "tableau": "data analysis",
+    "active directory": "windows admin",
+    "windows server": "windows admin",
+}
+
+EDUCATION_LINE_RE = re.compile(
+    r"\b(?:b\.?\s*tech|b\.?\s*e|m\.?\s*tech|m\.?\s*e|b\.?\s*sc|m\.?\s*sc|bca|mca|bba|mba|"
+    r"bachelor|master|university|college|school|institute|academy|diploma|ssc|hsc|"
+    r"10th|12th|matriculation|intermediate|graduation|cgpa|gpa|percentage|board\s+of|"
+    r"curriculum\s+vitae|academic|qualification)\b",
+    re.IGNORECASE,
 )
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+CURRENT_YEAR = 2026
 
-model = SentenceTransformer('all-MiniLM-L6-v2')
+MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
 
 
-def extract_experience(text):
-    try:
-        text = text.lower()
-        text = text.replace("–", "-").replace("—", "-")
+def normalize_skill_name(raw: str) -> str:
+    cleaned = re.sub(r"\s+", " ", raw.strip().lower())
+    return SKILL_ALIASES.get(cleaned, cleaned)
 
-        max_yrs = 0.0
 
-        # Formats like "5+ years of experience" or "1.5 yrs exp"
-        exp_matches = re.findall(r'(\d+(?:\.\d+)?)\+?\s*(?:yr|yrs|year|years)(?:\s+of)?\s+(?:exp|experience)', text)
-        if exp_matches:
-            max_yrs = max(max_yrs, max([float(y) for y in exp_matches]))
+def extract_skills(text: str, extra_skills: Optional[List[str]] = None) -> List[str]:
+    """Extract normalized skills using word-boundary regexes."""
+    if not text:
+        return []
+    found = set()
+    for skill, patterns in COMPILED_SKILL_PATTERNS.items():
+        for pat in patterns:
+            if pat.search(text):
+                found.add(skill)
+                break
 
-        # General "X years" (take the highest reasonable one under 40)
-        general_matches = re.findall(r'(\d+(?:\.\d+)?)\+?\s*(?:yr|yrs|year|years)(?!\s*old)', text)
-        if general_matches:
-            valid_yrs = [float(y) for y in general_matches if 0 < float(y) < 40]
-            if valid_yrs:
-                max_yrs = max(max_yrs, max(valid_yrs))
-
-        # Formats like "2018 - 2022" or "2020 - present"
-        ranges = re.findall(r'(19\d{2}|20\d{2})\s*(?:-|to|–|—)\s*(19\d{2}|20\d{2}|present|current|now|till\s*date)', text)
-        intervals: list[tuple[int, int]] = []
-        current_year = 2026
-        for start_str, end_str in ranges:
-            start_yr = int(start_str)
-            
-            end_str_clean = end_str.strip()
-            if end_str_clean.startswith('present') or end_str_clean.startswith('current') or end_str_clean.startswith('now') or end_str_clean.startswith('till'):
-                end_yr = current_year
+    if extra_skills:
+        for raw_skill in extra_skills:
+            norm = normalize_skill_name(raw_skill)
+            if not norm or norm in found:
+                continue
+            if norm in COMPILED_SKILL_PATTERNS:
+                if any(p.search(text) for p in COMPILED_SKILL_PATTERNS[norm]):
+                    found.add(norm)
             else:
-                end_yr = int(end_str_clean)
-                
-            if start_yr <= end_yr and (end_yr - start_yr) < 40:
-                intervals.append((start_yr, end_yr))
-                
-        if intervals:
-            intervals.sort()
-            merged = [intervals[0]]
-            for current in intervals[1:]:
-                last = merged[-1]
-                if current[0] <= last[1]:
-                    merged[-1] = (last[0], max(last[1], current[1]))
-                else:
-                    merged.append(current)
-            total_range_yrs = sum(end - start for start, end in merged)
-            max_yrs = max(max_yrs, float(total_range_yrs))
+                pat = re.compile(r"(?<!\w)" + re.escape(norm) + r"(?!\w)", re.IGNORECASE)
+                if pat.search(text):
+                    found.add(norm)
 
-        # Check for months format if no years found (e.g. 6 months)
-        if max_yrs == 0:
-            month_matches = re.findall(r'(\d+)\s*(?:month|mos|months)', text)
-            if month_matches:
-                valid_mos = [float(m) for m in month_matches if 0 < float(m) < 120]
-                if valid_mos:
-                    max_yrs = max(max_yrs, max(valid_mos) / 12.0)
+    return sorted(found)
 
-        return round(max_yrs, 1)
+
+def _parse_month_year(token: str) -> Optional[float]:
+    token = token.strip().lower()
+    if any(w in token for w in ("present", "current", "now", "till", "ongoing", "to date")):
+        return CURRENT_YEAR + 12 / 12.0
+
+    token = re.sub(r"^\d{1,2}(?:st|nd|rd|th)?\s+", "", token)
+
+    m = re.match(r"([a-z]+)[,.\s/-]+((?:19|20)\d{2})$", token)
+    if m and m.group(1) in MONTH_MAP:
+        return int(m.group(2)) + (MONTH_MAP[m.group(1)] - 1) / 12.0
+
+    m = re.match(r"(\d{1,2})[/-]((?:19|20)\d{2})$", token)
+    if m and 1 <= int(m.group(1)) <= 12:
+        return int(m.group(2)) + (int(m.group(1)) - 1) / 12.0
+
+    m = re.match(r"^((?:19|20)\d{2})$", token)
+    if m:
+        return float(m.group(1))
+
+    return None
+
+
+def _is_open_ended_token(token: str) -> bool:
+    t = token.strip().lower()
+    return any(w in t for w in ("present", "current", "now", "till", "ongoing", "to date"))
+
+
+def _merge_interval_years(intervals: List[Tuple[float, float]]) -> float:
+    if not intervals:
+        return 0.0
+    sorted_iv = sorted(intervals)
+    merged = [sorted_iv[0]]
+    for cur_s, cur_e in sorted_iv[1:]:
+        last_s, last_e = merged[-1]
+        if cur_s <= last_e:
+            merged[-1] = (last_s, max(last_e, cur_e))
+        else:
+            merged.append((cur_s, cur_e))
+    return sum(e - s for s, e in merged)
+
+
+def extract_experience(text: str) -> float:
+    """Estimate years of professional experience while filtering education dates."""
+    if not text:
+        return 0.0
+    try:
+        clean = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", text)
+        clean_lower = clean.lower()
+
+        explicit_yrs = 0.0
+
+        ym_matches = re.findall(
+            r"(\d+)\s*(?:yr|yrs|year|years)\s*(?:and\s*)?(\d+)\s*(?:month|mos|months)\b",
+            clean_lower,
+        )
+        for yrs_s, mos_s in ym_matches:
+            val = float(yrs_s) + float(mos_s) / 12.0
+            if 0 < val < 40:
+                explicit_yrs = max(explicit_yrs, val)
+
+        exp_matches = re.findall(
+            r"(\d+(?:\.\d+)?)\+?\s*(?:(?:yr|yrs|year|years)\s*)?(?:of\s+)?(?:hands[- ]on\s+|work\s+|professional\s+|relevant\s+|it\s+|total\s+)?(?:exp|experience)\b",
+            clean_lower,
+        )
+        if exp_matches:
+            valid = [float(y) for y in exp_matches if 0 < float(y) < 40]
+            if valid:
+                explicit_yrs = max(explicit_yrs, max(valid))
+
+        exp_prefix_matches = re.findall(
+            r"(?:experience|exp)\s*(?:of|:|-)?\s*(\d+(?:\.\d+)?)\+?\s*(?:yr|yrs|year|years)\b",
+            clean_lower,
+        )
+        if exp_prefix_matches:
+            valid = [float(y) for y in exp_prefix_matches if 0 < float(y) < 40]
+            if valid:
+                explicit_yrs = max(explicit_yrs, max(valid))
+
+        general_matches = re.findall(
+            r"(\d+(?:\.\d+)?)\+?\s*(?:yr|yrs|year|years)(?!\s*(?:old|course|degree|program|diploma))",
+            clean_lower,
+        )
+        if general_matches:
+            valid = [float(y) for y in general_matches if 0 < float(y) < 40]
+            if valid:
+                explicit_yrs = max(explicit_yrs, max(valid))
+
+        month_matches = re.findall(
+            r"(\d+(?:\.\d+)?)\+?\s*(?:month|mos|months)\b",
+            clean_lower,
+        )
+        month_yrs = 0.0
+        if month_matches:
+            valid_mos = [float(m) for m in month_matches if 0 < float(m) < 120]
+            if valid_mos:
+                month_yrs = max(valid_mos) / 12.0
+
+        closed_intervals: List[Tuple[float, float]] = []
+        open_intervals: List[Tuple[float, float]] = []
+        date_token = r"(?:(?:\d{1,2}(?:st|nd|rd|th)?\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[,.\s/-]+(?:19|20)\d{2}|\d{1,2}[/-](?:19|20)\d{2}|(?:19|20)\d{2})"
+        end_token = rf"(?:{date_token}|(?:till\s+)?(?:present|current(?:\s+date)?|now|date|ongoing))"
+        range_re = re.compile(rf"({date_token})\s*(?:-|to|till)\s*({end_token})", re.IGNORECASE)
+
+        for line in clean.splitlines():
+            line_stripped = line.strip()
+            if not line_stripped or EDUCATION_LINE_RE.search(line_stripped):
+                continue
+            for start_str, end_str in range_re.findall(line_stripped):
+                s = _parse_month_year(start_str)
+                e = _parse_month_year(end_str)
+                if s is not None and e is not None and s <= e and (e - s) < 35:
+                    if _is_open_ended_token(end_str):
+                        open_intervals.append((s, e))
+                    else:
+                        closed_intervals.append((s, e))
+
+        closed_yrs = _merge_interval_years(closed_intervals)
+        open_yrs = _merge_interval_years(closed_intervals + open_intervals)
+
+        if explicit_yrs > 0 or month_yrs > 0:
+            best = max(explicit_yrs, month_yrs, closed_yrs)
+        else:
+            best = max(closed_yrs, open_yrs)
+
+        return round(min(best, 40.0), 1)
     except Exception as e:
         print(f"Error in extract_experience: {e}")
-        return 0
+        return 0.0
 
 
-# -----------------------------
-# SKILL EXTRACTION
-# -----------------------------
-def extract_skills(text):
-    try:
-        skills = []
+def _clean_doc_text(text: str) -> str:
+    text = re.sub(r'HYPERLINK\s+"[^"]*"', " ", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x07", " ").replace("\x0b", "\n").replace("\x0c", "\n")
+    text = "".join(ch for ch in text if ch == "\n" or ch == "\t" or ord(ch) >= 32)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
-        skill_keywords = {
-            "python": ["python"],
-            "java": ["java"],
-            "testing": ["testing", "qa", "quality assurance"],
-            "frontend": ["react", "javascript", "html", "css"]
-        }
 
-        text_lower = text.lower()
+def _extract_ole_doc_text(file_path: str) -> str:
+    """Pure-Python MS-DOC (OLE2) piece-table text extractor for legacy .doc files."""
+    import olefile
 
-        for skill, variants in skill_keywords.items():
-            for word in variants:
-                if word in text_lower:
-                    skills.append(skill)
-                    break
+    if not olefile.isOleFile(file_path):
+        with open(file_path, "rb") as f:
+            raw = f.read()
+        decoded = raw.decode("utf-8", errors="ignore")
+        if decoded.lstrip().startswith("{\\rtf"):
+            decoded = re.sub(r"\\[a-z]+\d*\s?", " ", decoded)
+            decoded = re.sub(r"[{}]", " ", decoded)
+        return _clean_doc_text(decoded)
 
-        return list(set(skills))
-    except:
+    with olefile.OleFileIO(file_path) as ole:
+        if not ole.exists("WordDocument"):
+            return ""
+        wd = ole.openstream("WordDocument").read()
+        if len(wd) < 0x01AA:
+            return ""
+
+        flags = struct.unpack_from("<H", wd, 0x000A)[0]
+        table_name = "1Table" if (flags & 0x0200) else "0Table"
+        ccp_text = struct.unpack_from("<I", wd, 0x004C)[0]
+        fc_clx, lcb_clx = struct.unpack_from("<II", wd, 0x01A2)
+
+        if ole.exists(table_name) and lcb_clx > 0:
+            tbl = ole.openstream(table_name).read()
+            if fc_clx + lcb_clx <= len(tbl):
+                clx = tbl[fc_clx : fc_clx + lcb_clx]
+                pos = 0
+                while pos < len(clx):
+                    clxt = clx[pos]
+                    if clxt == 1:
+                        cb = struct.unpack_from("<H", clx, pos + 1)[0]
+                        pos += 3 + cb
+                    elif clxt == 2:
+                        lcb = struct.unpack_from("<I", clx, pos + 1)[0]
+                        plc = clx[pos + 5 : pos + 5 + lcb]
+                        n = (lcb - 4) // 12
+                        cps = [struct.unpack_from("<I", plc, i * 4)[0] for i in range(n + 1)]
+                        parts: List[str] = []
+                        for i in range(n):
+                            cp_start, cp_end = cps[i], cps[i + 1]
+                            if cp_start >= ccp_text:
+                                break
+                            cp_end = min(cp_end, ccp_text)
+                            pcd_off = (n + 1) * 4 + i * 8
+                            fc_raw = struct.unpack_from("<I", plc, pcd_off + 2)[0]
+                            is_compressed = bool(fc_raw & 0x40000000)
+                            fc = fc_raw & 0x3FFFFFFF
+                            char_count = cp_end - cp_start
+                            if is_compressed:
+                                byte_off = fc // 2
+                                chunk = wd[byte_off : byte_off + char_count].decode("cp1252", errors="ignore")
+                            else:
+                                byte_off = fc
+                                chunk = wd[byte_off : byte_off + char_count * 2].decode("utf-16-le", errors="ignore")
+                            parts.append(chunk)
+                        return _clean_doc_text("".join(parts))
+                    else:
+                        break
+    return ""
+
+
+def _load_single_file(file_path: str, filename: str) -> List[ResumeDocument]:
+    ext = os.path.splitext(filename)[1].lower().lstrip(".")
+    docs: List[ResumeDocument] = []
+
+    if ext == "pdf":
+        reader = PdfReader(file_path)
+        for page_idx, page in enumerate(reader.pages):
+            txt = page.extract_text() or ""
+            if txt.strip():
+                docs.append(ResumeDocument(page_content=txt, metadata={"page": page_idx}))
+    elif ext == "txt":
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                txt = f.read()
+        except UnicodeDecodeError:
+            with open(file_path, "r", encoding="latin-1", errors="ignore") as f:
+                txt = f.read()
+        if txt.strip():
+            docs.append(ResumeDocument(page_content=txt, metadata={}))
+    elif ext == "docx":
+        import docx as python_docx
+
+        d = python_docx.Document(file_path)
+        parts = [p.text for p in d.paragraphs if p.text.strip()]
+        for table in d.tables:
+            for row in table.rows:
+                row_txt = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                if row_txt:
+                    parts.append(row_txt)
+        text = "\n".join(parts)
+        if text.strip():
+            docs.append(ResumeDocument(page_content=text, metadata={}))
+    elif ext == "doc":
+        text = _extract_ole_doc_text(file_path)
+        if not text and shutil.which("soffice"):
+            # Rare non-OLE2 .doc fallback if LibreOffice happens to be installed
+            import subprocess
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as out_dir:
+                subprocess.run(
+                    ["soffice", "--headless", "--convert-to", "txt:Text", "--outdir", out_dir, file_path],
+                    capture_output=True,
+                    check=False,
+                )
+                stem = os.path.splitext(os.path.basename(file_path))[0]
+                txt_out = os.path.join(out_dir, f"{stem}.txt")
+                if os.path.exists(txt_out):
+                    with open(txt_out, "r", encoding="utf-8", errors="ignore") as f:
+                        text = f.read()
+        if text.strip():
+            docs.append(ResumeDocument(page_content=text, metadata={}))
+    else:
         return []
 
+    cleaned_docs: List[ResumeDocument] = []
+    for doc in docs:
+        cleaned = _clean_doc_text(doc.page_content)
+        if cleaned:
+            doc.page_content = cleaned
+            doc.metadata["source"] = filename
+            doc.metadata["file_type"] = ext
+            cleaned_docs.append(doc)
 
-# -----------------------------
-# LOAD DOCUMENTS
-# -----------------------------
-def load_documents(data_path="data"):
-    documents = []
+    return cleaned_docs
 
-    print("📂 Loading files...")
+
+def load_documents_with_report(data_path: str = "data") -> Tuple[List[ResumeDocument], List[str], List[Dict[str, str]]]:
+    """Load supported resumes from a directory and report parsed/failed files."""
+    documents: List[ResumeDocument] = []
+    parsed_files: List[str] = []
+    failed_files: List[Dict[str, str]] = []
 
     if not os.path.exists(data_path):
-        print("❌ Data folder not found!")
-        return
+        return documents, parsed_files, failed_files
 
-    for file in os.listdir(data_path):
+    supported_exts = {".pdf", ".txt", ".docx", ".doc"}
+
+    for file in sorted(os.listdir(data_path)):
         file_path = os.path.join(data_path, file)
+        if not os.path.isfile(file_path):
+            continue
+        ext = os.path.splitext(file)[1].lower()
+        if ext not in supported_exts:
+            continue
 
         try:
-            if file.endswith(".pdf"):
-                loader = PyPDFLoader(file_path)
-
-            elif file.endswith(".txt"):
-                loader = TextLoader(file_path)
-
-            elif file.endswith(".docx") or file.endswith(".doc"):
-                loader = UnstructuredWordDocumentLoader(file_path)
-
+            docs = _load_single_file(file_path, file)
+            if docs:
+                documents.extend(docs)
+                parsed_files.append(file)
             else:
-                continue
-
-            docs = loader.load()
-
-            for doc in docs:
-                doc.metadata["source"] = file
-
-            documents.extend(docs)
-
+                failed_files.append({"file": file, "reason": "No readable text extracted"})
         except Exception as e:
-            print(f"❌ Failed loading {file}: {e}")
+            print(f"Failed loading {file}: {e}")
+            failed_files.append({"file": file, "reason": str(e)})
 
-    print(f"✅ Loaded documents: {len(documents)}")
-    
-    return documents
+    return documents, parsed_files, failed_files
 
 
-# -----------------------------
-# SPLIT DOCUMENTS
-# -----------------------------
-def split_documents(documents):
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=100
-    )
+def load_documents(data_path: str = "data") -> List[ResumeDocument]:
+    docs, _, _ = load_documents_with_report(data_path)
+    return docs
 
-    chunks = splitter.split_documents(documents)
 
-    for chunk in chunks:
-        chunk.metadata["source"] = chunk.metadata.get("source", "unknown")
+def _split_text(text: str, chunk_size: int = 600, chunk_overlap: int = 120) -> List[str]:
+    """Lightweight recursive character splitter without heavy framework dependencies."""
+    if len(text) <= chunk_size:
+        return [text]
 
-    print(f"✂️ Total chunks: {len(chunks)}")
+    chunks: List[str] = []
+    start = 0
+    text_len = len(text)
+
+    while start < text_len:
+        end = min(start + chunk_size, text_len)
+        if end < text_len:
+            # Prefer breaking cleanly on paragraph, newline, sentence, or space
+            split_at = -1
+            for sep in ("\n\n", "\n", ". ", " "):
+                pos = text.rfind(sep, start + chunk_size // 2, end)
+                if pos != -1:
+                    split_at = pos + len(sep)
+                    break
+            if split_at != -1:
+                end = split_at
+
+        piece = text[start:end].strip()
+        if piece:
+            chunks.append(piece)
+
+        if end >= text_len:
+            break
+        next_start = max(start + 1, end - chunk_overlap)
+        start = next_start
 
     return chunks
 
 
-# -----------------------------
-# VECTOR STORE
-# -----------------------------
-def create_vector_store(chunks):
-    if not chunks:
-        raise ValueError("❌ No chunks found. Check data folder.")
+def split_documents(documents: List[ResumeDocument], chunk_size: int = 600, chunk_overlap: int = 120) -> List[ResumeDocument]:
+    if not documents:
+        return []
+    chunks: List[ResumeDocument] = []
+    for doc in documents:
+        source = doc.metadata.get("source", "unknown")
+        file_type = doc.metadata.get("file_type", os.path.splitext(source)[1].lower().lstrip("."))
+        for piece in _split_text(doc.page_content, chunk_size=chunk_size, chunk_overlap=chunk_overlap):
+            chunks.append(
+                ResumeDocument(
+                    page_content=piece,
+                    metadata={"source": source, "file_type": file_type},
+                )
+            )
+    return chunks
 
-    texts = [doc.page_content for doc in chunks if doc.page_content.strip()]
-    metadata = [doc.metadata for doc in chunks if doc.page_content.strip()]
+
+def create_vector_store(chunks: List[ResumeDocument]):
+    if not chunks:
+        raise ValueError("No text chunks found to index.")
+
+    texts: List[str] = []
+    metadata: List[Dict[str, Any]] = []
+    for doc in chunks:
+        if doc.page_content and doc.page_content.strip():
+            texts.append(doc.page_content)
+            metadata.append(doc.metadata)
 
     if not texts:
-        raise ValueError("❌ All documents are empty.")
+        raise ValueError("All extracted documents are empty.")
 
-    embeddings = model.encode(texts)
+    embedder = get_embedder()
+    embeddings = embedder.encode(texts, batch_size=16, normalize_embeddings=True)
 
-    if len(embeddings.shape) < 2:
-        raise ValueError("❌ Embedding failed.")
+    if embeddings.ndim < 2:
+        raise ValueError("Embedding generation failed.")
 
-    index = faiss.IndexFlatL2(embeddings.shape[1])
+    index = faiss.IndexFlatIP(embeddings.shape[1])
     index.add(embeddings)
+
+    del embeddings
+    gc.collect()
 
     return index, texts, metadata
 
 
-# -----------------------------
-# BUILD RESUME INDEX
-# -----------------------------
-def build_resume_index(texts, metadata):
-    resume_data = {}
+def build_resume_index(texts: List[str], metadata: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    resume_data: Dict[str, Dict[str, Any]] = {}
 
     for text, meta in zip(texts, metadata):
         source = meta["source"]
-
         if source not in resume_data:
             resume_data[source] = {
                 "full_text": "",
                 "skills": [],
-                "experience": 0
+                "experience": 0.0,
+                "file_type": meta.get("file_type", os.path.splitext(source)[1].lower().lstrip(".")),
+                "preview": "",
             }
+        resume_data[source]["full_text"] += "\n" + text
 
-        resume_data[source]["full_text"] += " " + text
-
-    for source in resume_data:
-        full_text = resume_data[source]["full_text"]
-
-        resume_data[source]["skills"] = extract_skills(full_text)
-        resume_data[source]["experience"] = extract_experience(full_text)
+    for source, info in resume_data.items():
+        full_text = info["full_text"].strip()
+        info["skills"] = extract_skills(full_text)
+        info["experience"] = extract_experience(full_text)
+        preview = " ".join(full_text.split())
+        info["preview"] = preview[:260] + ("..." if len(preview) > 260 else "")
+        # Cap retained text per candidate to keep RAM small on 25+ resume batches
+        info["full_text"] = full_text[:20000]
 
     return resume_data
 
 
-# -----------------------------
-# RETRIEVE
-# -----------------------------
-def retrieve(query, index, texts, metadata, resume_data, k=5):
+def retrieve(
+    query: str,
+    index,
+    texts: List[str],
+    metadata: List[Dict[str, Any]],
+    resume_data: Dict[str, Dict[str, Any]],
+    k: int = 25,
+    min_experience: Optional[float] = None,
+    required_skills_override: Optional[List[str]] = None,
+    skill_match_mode: str = "any",
+    file_types: Optional[List[str]] = None,
+    sort_by: str = "relevance",
+) -> List[Dict[str, Any]]:
+    """Retrieve and rank unique candidate resumes using hybrid semantic + structured scoring."""
     try:
-        query_embedding = model.encode([query])
-        # Only search up to the number of elements in the index to avoid -1
-        search_k = min(k, index.ntotal)
-        if search_k == 0:
+        if index is None or index.ntotal == 0 or not resume_data:
             return []
-            
-        distances, indices = index.search(query_embedding, search_k)
 
-        required_years = extract_experience(query)
-        required_skills = extract_skills(query)
+        query_text = (query or "").strip() or "candidate resume skills experience"
+        embedder = get_embedder()
+        query_embedding = embedder.encode([query_text], batch_size=1, normalize_embeddings=True)
 
-        results = []
+        similarities, indices = index.search(query_embedding, index.ntotal)
 
-        for idx, i in enumerate(indices[0]):
-            if i == -1:
+        candidate_chunks: Dict[str, List[Tuple[float, str]]] = {}
+        for pos, chunk_idx in enumerate(indices[0]):
+            if chunk_idx == -1:
                 continue
-                
-            text = texts[i]
-            meta = metadata[i]
-            source = meta.get("source", "Unknown")
+            sim = float(similarities[0][pos])
+            source = metadata[chunk_idx].get("source", "Unknown")
+            candidate_chunks.setdefault(source, []).append((sim, texts[chunk_idx]))
 
-            candidate_years = float(resume_data[source].get("experience", 0.0))
-            candidate_skills = resume_data[source].get("skills", [])
+        query_years = extract_experience(query_text)
+        target_years = max(query_years, float(min_experience or 0.0))
 
-            keyword_score: int = 0
-            
-            for skill in required_skills:
-                if skill in candidate_skills:
-                    keyword_score += 3
+        explicit_skills = [normalize_skill_name(s) for s in (required_skills_override or []) if s.strip()]
+        prompt_skills = extract_skills(query_text, extra_skills=explicit_skills)
+        required_skills = sorted(set(prompt_skills) | set(explicit_skills))
 
-            if required_years > 0 and candidate_years >= required_years:
-                keyword_score += 3
+        allowed_types = {ft.strip().lower().lstrip(".") for ft in (file_types or []) if ft.strip()}
 
-            semantic_score = float(1 / (1 + float(distances[0][idx])))
-            final_score = float(keyword_score + semantic_score)
+        results: List[Dict[str, Any]] = []
+        for source, info in resume_data.items():
+            file_type = info.get("file_type", "")
+            if allowed_types and file_type not in allowed_types:
+                continue
 
+            candidate_years = float(info.get("experience", 0.0))
+            if min_experience is not None and candidate_years < float(min_experience):
+                continue
+
+            candidate_skills = (
+                extract_skills(info.get("full_text", ""), extra_skills=explicit_skills)
+                if explicit_skills
+                else list(info.get("skills", []))
+            )
+
+            matched_skills = [s for s in required_skills if s in candidate_skills]
             missing_skills = [s for s in required_skills if s not in candidate_skills]
-            lacking_experience = max(0, required_years - candidate_years)
 
-            results.append({
-                "text": text,
-                "source": source,
-                "candidate_skills": candidate_skills,
-                "candidate_experience": round(float(candidate_years), 1),
-                "missing_skills": missing_skills,
-                "lacking_experience": round(float(lacking_experience), 1),
-                "keyword_score": int(keyword_score),
-                "semantic_score": round(semantic_score, 3),
-                "final_score": round(final_score, 3)
-            })
+            if explicit_skills and skill_match_mode == "all":
+                if any(s not in candidate_skills for s in explicit_skills):
+                    continue
+            elif explicit_skills and skill_match_mode == "any":
+                if not any(s in candidate_skills for s in explicit_skills):
+                    continue
 
-        results.sort(key=lambda x: x["final_score"], reverse=True)
+            chunks_for_cand = candidate_chunks.get(source, [])
+            if chunks_for_cand:
+                chunks_for_cand.sort(key=lambda item: item[0], reverse=True)
+                max_sim = chunks_for_cand[0][0]
+                top2_avg = sum(s for s, _ in chunks_for_cand[:2]) / min(2, len(chunks_for_cand))
+                raw_semantic = 0.7 * max_sim + 0.3 * top2_avg
+                best_excerpt = " ".join(chunks_for_cand[0][1].split())
+            else:
+                raw_semantic = 0.0
+                best_excerpt = info.get("preview", "")
+
+            semantic_score = max(0.0, min(1.0, raw_semantic))
+            semantic_pct = round(semantic_score * 100.0, 1)
+
+            if required_skills:
+                skill_pct = round((len(matched_skills) / len(required_skills)) * 100.0, 1)
+            else:
+                skill_pct = 100.0
+
+            if target_years > 0:
+                exp_ratio = min(1.0, candidate_years / target_years)
+                exp_pct = round(exp_ratio * 100.0, 1)
+            else:
+                exp_pct = 100.0
+
+            if required_skills and target_years > 0:
+                final_score = 0.45 * semantic_pct + 0.35 * skill_pct + 0.20 * exp_pct
+            elif required_skills:
+                final_score = 0.55 * semantic_pct + 0.45 * skill_pct
+            elif target_years > 0:
+                final_score = 0.65 * semantic_pct + 0.35 * exp_pct
+            else:
+                final_score = semantic_pct
+
+            lacking_experience = max(0.0, round(target_years - candidate_years, 1))
+
+            results.append(
+                {
+                    "text": best_excerpt,
+                    "source": source,
+                    "file_type": file_type,
+                    "candidate_skills": candidate_skills,
+                    "matched_skills": matched_skills,
+                    "missing_skills": missing_skills,
+                    "candidate_experience": round(candidate_years, 1),
+                    "required_experience": round(target_years, 1),
+                    "lacking_experience": lacking_experience,
+                    "skill_match_pct": skill_pct,
+                    "experience_match_pct": exp_pct,
+                    "semantic_score": round(semantic_score, 3),
+                    "semantic_pct": semantic_pct,
+                    "final_score": round(final_score, 1),
+                }
+            )
+
+        if sort_by == "experience":
+            results.sort(key=lambda x: (x["candidate_experience"], x["final_score"]), reverse=True)
+        elif sort_by == "skills":
+            results.sort(key=lambda x: (x["skill_match_pct"], x["final_score"]), reverse=True)
+        elif sort_by == "semantic":
+            results.sort(key=lambda x: (x["semantic_pct"], x["final_score"]), reverse=True)
+        else:
+            results.sort(key=lambda x: (x["final_score"], x["skill_match_pct"], x["candidate_experience"]), reverse=True)
+
+        if k and k > 0:
+            return results[:k]
         return results
 
     except Exception as e:
