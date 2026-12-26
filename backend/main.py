@@ -5,8 +5,8 @@ from typing import List
 import os
 import shutil
 import tempfile
-from backend.rag import load_documents, split_documents, create_vector_store, build_resume_index, retrieve
-from backend.utils import generate_answer
+from rag import load_documents, split_documents, create_vector_store, build_resume_index, retrieve
+from utils import generate_answer
 
 app = FastAPI(title="RAG Hiring Assistant")
 
