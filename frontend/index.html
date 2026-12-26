@@ -26,7 +26,7 @@
             </div>
             <h1>The Candidate <span class="serif-italic">Dossier</span></h1>
             <p class="masthead-sub">
-                Precision hybrid retrieval &amp; structured credential screening for curated shortlists of 25+ resumes.
+                Precision hybrid retrieval &amp; structured credential screening &mdash; upload 2 to 100 resumes to surface your top N candidates.
             </p>
         </header>
 
@@ -39,7 +39,7 @@
                 </div>
                 <div class="source-tabs" role="tablist" aria-label="Resume Source Mode">
                     <button type="button" class="source-tab active" id="tab-upload" role="tab" aria-selected="true">
-                        Upload Batch (25+)
+                        Upload Batch (2&ndash;100)
                     </button>
                     <button type="button" class="source-tab" id="tab-library" role="tab" aria-selected="false">
                         Built-In Archive <span class="tab-count" id="library-count-pill">...</span>
@@ -106,13 +106,9 @@
                     </div>
 
                     <div class="field-block">
-                        <label for="top-k">Shortlist Display Limit</label>
-                        <select id="top-k" name="top_k">
-                            <option value="5">Top 5 Candidates</option>
-                            <option value="10">Top 10 Candidates</option>
-                            <option value="25" selected>Top 25 Candidates</option>
-                            <option value="100">All Screened (Up to 100)</option>
-                        </select>
+                        <label for="top-k">Top N Candidates (1&ndash;100)</label>
+                        <input type="number" id="top-k" name="top_k" min="1" max="100" step="1" value="10"
+                            placeholder="e.g. 10">
                     </div>
                 </div>
 
@@ -121,7 +117,7 @@
                     <div class="field-label-row">
                         <label>Candidate Resume Vault <span class="count-badge" id="queue-count-badge">0 files queued</span></label>
                         <div class="queue-actions">
-                            <span class="format-summary" id="queue-format-summary">Supports .pdf, .doc, .docx, .txt &mdash; 25+ batch ready</span>
+                            <span class="format-summary" id="queue-format-summary">Supports .pdf, .doc, .docx, .txt &mdash; 2 to 100 resumes</span>
                             <button type="button" class="text-btn hidden" id="clear-files-btn">Clear Vault</button>
                         </div>
                     </div>
@@ -134,7 +130,7 @@
                             <line x1="12" y1="18" x2="12" y2="12"></line>
                             <polyline points="9 15 12 12 15 15"></polyline>
                         </svg>
-                        <p class="vault-primary">Drop 25+ candidate resumes here, or <span class="vault-link">browse files</span></p>
+                        <p class="vault-primary">Drop 2&ndash;100 candidate resumes here, or <span class="vault-link">browse files</span></p>
                         <p class="vault-secondary">Add multiple batches sequentially &bull; Duplicate filenames auto-preserved</p>
                         <input type="file" id="file-input" name="files" multiple accept=".pdf,.txt,.docx,.doc">
                     </div>
@@ -255,13 +251,8 @@
                         </select>
                     </div>
                     <div class="filter-control">
-                        <label for="live-limit">Show Top</label>
-                        <select id="live-limit">
-                            <option value="5">Top 5</option>
-                            <option value="10">Top 10</option>
-                            <option value="25" selected>Top 25</option>
-                            <option value="999">All Matches</option>
-                        </select>
+                        <label for="live-limit">Show Top N</label>
+                        <input type="number" id="live-limit" min="1" max="100" step="1" value="10" placeholder="10">
                     </div>
                 </div>
 

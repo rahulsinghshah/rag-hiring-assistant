@@ -3,6 +3,7 @@ uvicorn
 python-multipart
 faiss-cpu
 numpy
+scikit-learn
 onnxruntime
 tokenizers
 huggingface-hub

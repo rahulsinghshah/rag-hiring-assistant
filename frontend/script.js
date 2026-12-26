@@ -157,6 +157,7 @@ document.addEventListener('DOMContentLoaded', () => {
         clearError();
         const incoming = Array.from(fileList || []);
         let ignoredCount = 0;
+        let capReached = false;
 
         incoming.forEach((file) => {
             const ext = file.name.split('.').pop().toLowerCase();
@@ -168,12 +169,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 (f) => f.name === file.name && f.size === file.size && f.lastModified === file.lastModified
             );
             if (!alreadyQueued) {
+                if (selectedFiles.length >= 100) {
+                    capReached = true;
+                    return;
+                }
                 selectedFiles.push(file);
             }
         });
 
         if (ignoredCount > 0) {
             showError(`${ignoredCount} unsupported file(s) were skipped. Accepted formats: .pdf, .doc, .docx, .txt.`);
+        } else if (capReached) {
+            showError('Maximum batch size is 100 resumes per screening run.');
         }
 
         renderFileManifest();
@@ -190,7 +197,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderFileManifest() {
         const count = selectedFiles.length;
         queueCountBadge.textContent = `${count} file${count === 1 ? '' : 's'} queued`;
-        queueCountBadge.classList.toggle('ready', count >= 25);
+        queueCountBadge.classList.toggle('ready', count >= 2);
 
         if (count === 0) {
             manifestWrapper.classList.add('hidden');
@@ -242,9 +249,15 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        if (sourceMode === 'upload' && selectedFiles.length === 0) {
-            showError('Please upload candidate resumes or switch to "Built-In Archive" mode.');
-            return;
+        if (sourceMode === 'upload') {
+            if (selectedFiles.length < 2) {
+                showError('Please upload at least 2 candidate resumes (2–100 supported), or switch to "Built-In Archive" mode.');
+                return;
+            }
+            if (selectedFiles.length > 100) {
+                showError('Please keep the batch to 100 resumes or fewer.');
+                return;
+            }
         }
 
         setLoading(true);
@@ -303,8 +316,9 @@ document.addEventListener('DOMContentLoaded', () => {
         allScreenedCandidates = Array.isArray(data.sources) ? data.sources : [];
         activeSkillFilters.clear();
 
-        // Sync live limit with intake Top-K choice
-        liveLimit.value = topKSelect.value === '100' ? '999' : topKSelect.value;
+        // Sync live limit with intake Top-N choice (1-100)
+        const requestedTopN = Math.max(1, Math.min(100, parseInt(topKSelect.value, 10) || 10));
+        liveLimit.value = String(requestedTopN);
         liveSearch.value = '';
         liveMinExp.value = '';
         liveMinScore.value = '0';
@@ -379,7 +393,7 @@ document.addEventListener('DOMContentLoaded', () => {
         liveMinScore.value = '0';
         liveFormat.value = 'all';
         liveSort.value = 'final_score';
-        liveLimit.value = '25';
+        liveLimit.value = String(Math.max(1, Math.min(100, parseInt(topKSelect.value, 10) || 10)));
         filterExactSkills.checked = false;
         filterMeetsExp.checked = false;
         activeSkillFilters.clear();
@@ -393,7 +407,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const minScore = parseFloat(liveMinScore.value) || 0;
         const fmt = liveFormat.value;
         const sortField = liveSort.value;
-        const limit = parseInt(liveLimit.value, 10) || 25;
+        const limit = Math.max(1, Math.min(100, parseInt(liveLimit.value, 10) || 10));
         const exactSkillsOnly = filterExactSkills.checked;
         const meetsExpOnly = filterMeetsExp.checked;
 

@@ -31,13 +31,21 @@ class _OnnxMiniLMEmbedder:
 
     def __init__(self, repo_id: str = MODEL_REPO_ID):
         import onnxruntime as ort
+        import tokenizers as tokenizers_mod
         from huggingface_hub import hf_hub_download
-        from tokenizers import Tokenizer
 
         tok_path = hf_hub_download(repo_id, "tokenizer.json")
-        self.tokenizer = Tokenizer.from_file(tok_path)
-        self.tokenizer.enable_truncation(max_length=256)
-        self.tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
+        tok = tokenizers_mod.Tokenizer.from_file(tok_path)
+        if hasattr(tok, "enable_truncation"):
+            # tokenizers < 1.0
+            tok.enable_truncation(max_length=256)
+            tok.enable_padding(pad_id=0, pad_token="[PAD]")
+            self.tokenizer = tok
+        else:
+            # tokenizers >= 1.0 (e.g. 1.0.1 on Python 3.14)
+            tok.truncation = tokenizers_mod.Truncation(max_length=256)
+            tok.padding = tokenizers_mod.Padding(pad_id=0, pad_token="[PAD]", length=None)
+            self.tokenizer = tok.compile()
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
@@ -693,6 +701,73 @@ def build_resume_index(texts: List[str], metadata: List[Dict[str, Any]]) -> Dict
     return resume_data
 
 
+def _clip_unit(values: np.ndarray) -> np.ndarray:
+    return np.clip(np.asarray(values, dtype=np.float32), 0.0, 1.0)
+
+
+def _compute_hybrid_features(
+    query_text: str,
+    candidate_rows: List[Dict[str, Any]],
+    has_skills: bool,
+    has_exp: bool,
+) -> None:
+    """Use scikit-learn ColumnTransformer over structured metrics and TF-IDF resume text."""
+    if not candidate_rows:
+        return
+
+    from sklearn.compose import ColumnTransformer
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.preprocessing import FunctionTransformer
+
+    feature_matrix = np.empty((len(candidate_rows), 4), dtype=object)
+    for idx, row in enumerate(candidate_rows):
+        feature_matrix[idx, 0] = row["_sem_ratio"]
+        feature_matrix[idx, 1] = row["_skill_ratio"]
+        feature_matrix[idx, 2] = row["_exp_ratio"]
+        feature_matrix[idx, 3] = row["_full_text"]
+
+    ct = ColumnTransformer(
+        transformers=[
+            ("structured_signals", FunctionTransformer(_clip_unit, validate=False), [0, 1, 2]),
+            ("lexical_tfidf", TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=3000), 3),
+        ],
+        sparse_threshold=0.0,
+    )
+
+    try:
+        transformed = ct.fit_transform(feature_matrix)
+        tfidf = ct.named_transformers_["lexical_tfidf"]
+        query_tfidf = tfidf.transform([query_text]).toarray()
+        tfidf_matrix = np.asarray(transformed[:, 3:], dtype=np.float32)
+        lexical_sims = (tfidf_matrix @ query_tfidf.T).ravel()
+    except ValueError:
+        # Empty vocabulary fallback if documents contain only stop words
+        transformed = np.asarray(feature_matrix[:, :3], dtype=np.float32)
+        lexical_sims = np.zeros(len(candidate_rows), dtype=np.float32)
+
+    for idx, row in enumerate(candidate_rows):
+        sem_pct = float(np.clip(transformed[idx, 0], 0.0, 1.0)) * 100.0
+        skill_pct = float(np.clip(transformed[idx, 1], 0.0, 1.0)) * 100.0
+        exp_pct = float(np.clip(transformed[idx, 2], 0.0, 1.0)) * 100.0
+        lexical_pct = float(np.clip(lexical_sims[idx], 0.0, 1.0)) * 100.0
+
+        if has_skills and has_exp:
+            final_score = 0.40 * sem_pct + 0.30 * skill_pct + 0.20 * exp_pct + 0.10 * lexical_pct
+        elif has_skills:
+            final_score = 0.48 * sem_pct + 0.40 * skill_pct + 0.12 * lexical_pct
+        elif has_exp:
+            final_score = 0.55 * sem_pct + 0.30 * exp_pct + 0.15 * lexical_pct
+        else:
+            final_score = 0.80 * sem_pct + 0.20 * lexical_pct
+
+        row["lexical_pct"] = round(lexical_pct, 1)
+        row["final_score"] = round(final_score, 1)
+        row.pop("_sem_ratio", None)
+        row.pop("_skill_ratio", None)
+        row.pop("_exp_ratio", None)
+        row.pop("_full_text", None)
+
+
 def retrieve(
     query: str,
     index,
@@ -706,7 +781,7 @@ def retrieve(
     file_types: Optional[List[str]] = None,
     sort_by: str = "relevance",
 ) -> List[Dict[str, Any]]:
-    """Retrieve and rank unique candidate resumes using hybrid semantic + structured scoring."""
+    """Retrieve and rank unique candidate resumes using HuggingFace embeddings + ColumnTransformer."""
     try:
         if index is None or index.ntotal == 0 or not resume_data:
             return []
@@ -774,25 +849,11 @@ def retrieve(
             semantic_score = max(0.0, min(1.0, raw_semantic))
             semantic_pct = round(semantic_score * 100.0, 1)
 
-            if required_skills:
-                skill_pct = round((len(matched_skills) / len(required_skills)) * 100.0, 1)
-            else:
-                skill_pct = 100.0
+            skill_ratio = (len(matched_skills) / len(required_skills)) if required_skills else 1.0
+            skill_pct = round(skill_ratio * 100.0, 1)
 
-            if target_years > 0:
-                exp_ratio = min(1.0, candidate_years / target_years)
-                exp_pct = round(exp_ratio * 100.0, 1)
-            else:
-                exp_pct = 100.0
-
-            if required_skills and target_years > 0:
-                final_score = 0.45 * semantic_pct + 0.35 * skill_pct + 0.20 * exp_pct
-            elif required_skills:
-                final_score = 0.55 * semantic_pct + 0.45 * skill_pct
-            elif target_years > 0:
-                final_score = 0.65 * semantic_pct + 0.35 * exp_pct
-            else:
-                final_score = semantic_pct
+            exp_ratio = min(1.0, candidate_years / target_years) if target_years > 0 else 1.0
+            exp_pct = round(exp_ratio * 100.0, 1)
 
             lacking_experience = max(0.0, round(target_years - candidate_years, 1))
 
@@ -811,9 +872,19 @@ def retrieve(
                     "experience_match_pct": exp_pct,
                     "semantic_score": round(semantic_score, 3),
                     "semantic_pct": semantic_pct,
-                    "final_score": round(final_score, 1),
+                    "_sem_ratio": semantic_score,
+                    "_skill_ratio": skill_ratio,
+                    "_exp_ratio": exp_ratio,
+                    "_full_text": info.get("full_text", "") or best_excerpt,
                 }
             )
+
+        _compute_hybrid_features(
+            query_text=query_text,
+            candidate_rows=results,
+            has_skills=bool(required_skills),
+            has_exp=bool(target_years > 0),
+        )
 
         if sort_by == "experience":
             results.sort(key=lambda x: (x["candidate_experience"], x["final_score"]), reverse=True)
