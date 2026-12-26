@@ -1,3 +1,4 @@
+import datetime
 import gc
 import os
 import re
@@ -229,14 +230,33 @@ SKILL_ALIASES: Dict[str, str] = {
 }
 
 EDUCATION_LINE_RE = re.compile(
-    r"\b(?:b\.?\s*tech|b\.?\s*e|m\.?\s*tech|m\.?\s*e|b\.?\s*sc|m\.?\s*sc|bca|mca|bba|mba|"
+    r"\b(?:b\.?\s*tech|b\.?\s*e|m\.?\s*tech|m\.?\s*e|b\.?\s*sc|m\.?\s*sc|b\.?\s*c\.?\s*a|m\.?\s*c\.?\s*a|"
+    r"bca|mca|bba|mba|b\.?\s*s\.?\s*b\.?\s*a|p\.?\s*u\.?\s*c|s\.?\s*s\.?\s*l\.?\s*c|"
     r"bachelor|master|university|college|school|institute|academy|diploma|ssc|hsc|"
     r"10th|12th|matriculation|intermediate|graduation|cgpa|gpa|percentage|board\s+of|"
-    r"curriculum\s+vitae|academic|qualification)\b",
+    r"curriculum\s+vitae|academic|qualification|passed\s+in|year\s+of\s+passing)\b",
     re.IGNORECASE,
 )
 
-CURRENT_YEAR = 2026
+NON_WORK_DURATION_RE = re.compile(
+    r"\b(?:training|course|certification|certificate|certified|workshop|bootcamp|"
+    r"seminar|ncc|academic|part[- ]?time|project\s+duration|duration\s*[:\-]\s*\d+\s*month|"
+    r"duration\s*[:\-]\s*\d+\s*week|college|university|school)\b",
+    re.IGNORECASE,
+)
+
+WORK_CONTEXT_RE = re.compile(
+    r"\b(?:exp|experience|worked|working|employed|engineer|developer|analyst|tester|"
+    r"associate|manager|lead|consultant|admin|administrator|specialist|intern|internship|"
+    r"full[- ]?time|role|designation|company|organization)\b",
+    re.IGNORECASE,
+)
+
+SOFTWARE_YEAR_RE = re.compile(
+    r"\b(?:windows|server|sql\s*server|office|vista|xp|nt|oracle|visual\s*studio|excel|word|"
+    r"dob|date\s+of\s+birth|born)\s*[:\-]?\s*(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
 
 MONTH_MAP = {
     "jan": 1, "january": 1,
@@ -252,6 +272,11 @@ MONTH_MAP = {
     "nov": 11, "november": 11,
     "dec": 12, "december": 12,
 }
+
+
+def _current_year_float() -> float:
+    today = datetime.date.today()
+    return today.year + (today.month - 1) / 12.0
 
 
 def normalize_skill_name(raw: str) -> str:
@@ -287,15 +312,19 @@ def extract_skills(text: str, extra_skills: Optional[List[str]] = None) -> List[
 
 
 def _parse_month_year(token: str) -> Optional[float]:
-    token = token.strip().lower()
+    token = token.strip().lower().replace("'", " ")
     if any(w in token for w in ("present", "current", "now", "till", "ongoing", "to date")):
-        return CURRENT_YEAR + 12 / 12.0
+        return _current_year_float()
 
     token = re.sub(r"^\d{1,2}(?:st|nd|rd|th)?\s+", "", token)
 
-    m = re.match(r"([a-z]+)[,.\s/-]+((?:19|20)\d{2})$", token)
+    # "Jan 2021" or "January, 2021" or "Mar-21"
+    m = re.match(r"([a-z]+)[,.\s/-]+((?:19|20)?\d{2})$", token)
     if m and m.group(1) in MONTH_MAP:
-        return int(m.group(2)) + (MONTH_MAP[m.group(1)] - 1) / 12.0
+        yr = int(m.group(2))
+        if yr < 100:
+            yr += 2000 if yr <= 35 else 1900
+        return yr + (MONTH_MAP[m.group(1)] - 1) / 12.0
 
     m = re.match(r"(\d{1,2})[/-]((?:19|20)\d{2})$", token)
     if m and 1 <= int(m.group(1)) <= 12:
@@ -327,93 +356,143 @@ def _merge_interval_years(intervals: List[Tuple[float, float]]) -> float:
     return sum(e - s for s, e in merged)
 
 
-def extract_experience(text: str) -> float:
-    """Estimate years of professional experience while filtering education dates."""
+def extract_experience_details(text: str) -> Tuple[float, str]:
+    """Return (years, human_readable_evidence) while avoiding education/training false positives."""
     if not text:
-        return 0.0
+        return 0.0, "Not stated"
     try:
         clean = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", text)
-        clean_lower = clean.lower()
+        lines = clean.splitlines()
 
-        explicit_yrs = 0.0
+        explicit_best = 0.0
+        explicit_evidence = ""
 
-        ym_matches = re.findall(
+        # Pattern families evaluated line-by-line so we skip education/training/part-time noise
+        ym_re = re.compile(
             r"(\d+)\s*(?:yr|yrs|year|years)\s*(?:and\s*)?(\d+)\s*(?:month|mos|months)\b",
-            clean_lower,
+            re.IGNORECASE,
         )
-        for yrs_s, mos_s in ym_matches:
-            val = float(yrs_s) + float(mos_s) / 12.0
-            if 0 < val < 40:
-                explicit_yrs = max(explicit_yrs, val)
-
-        exp_matches = re.findall(
-            r"(\d+(?:\.\d+)?)\+?\s*(?:(?:yr|yrs|year|years)\s*)?(?:of\s+)?(?:hands[- ]on\s+|work\s+|professional\s+|relevant\s+|it\s+|total\s+)?(?:exp|experience)\b",
-            clean_lower,
+        exp_after_re = re.compile(
+            r"(?:over|nearly|more\s+than|almost|ar?round|total)?\s*"
+            r"(\d+(?:\.\d+)?)\+?\s*(?:(?:yr|yrs|year|years)\s*)?(?:of\s+)?"
+            r"(?:hands[- ]on\s+|work\s+|professional\s+|relevant\s+|it\s+|total\s+)?"
+            r"(?:exp|experience)\b",
+            re.IGNORECASE,
         )
-        if exp_matches:
-            valid = [float(y) for y in exp_matches if 0 < float(y) < 40]
-            if valid:
-                explicit_yrs = max(explicit_yrs, max(valid))
-
-        exp_prefix_matches = re.findall(
-            r"(?:experience|exp)\s*(?:of|:|-)?\s*(\d+(?:\.\d+)?)\+?\s*(?:yr|yrs|year|years)\b",
-            clean_lower,
+        exp_before_re = re.compile(
+            r"(?:experience|exp)\s*(?:of|:|-|\s+is|\s+around|\s+over)?\s*"
+            r"(\d+(?:\.\d+)?)\+?\s*(?:yr|yrs|year|years)\b",
+            re.IGNORECASE,
         )
-        if exp_prefix_matches:
-            valid = [float(y) for y in exp_prefix_matches if 0 < float(y) < 40]
-            if valid:
-                explicit_yrs = max(explicit_yrs, max(valid))
-
-        general_matches = re.findall(
-            r"(\d+(?:\.\d+)?)\+?\s*(?:yr|yrs|year|years)(?!\s*(?:old|course|degree|program|diploma))",
-            clean_lower,
-        )
-        if general_matches:
-            valid = [float(y) for y in general_matches if 0 < float(y) < 40]
-            if valid:
-                explicit_yrs = max(explicit_yrs, max(valid))
-
-        month_matches = re.findall(
+        exp_months_re = re.compile(
             r"(\d+(?:\.\d+)?)\+?\s*(?:month|mos|months)\b",
-            clean_lower,
+            re.IGNORECASE,
         )
-        month_yrs = 0.0
-        if month_matches:
-            valid_mos = [float(m) for m in month_matches if 0 < float(m) < 120]
-            if valid_mos:
-                month_yrs = max(valid_mos) / 12.0
 
         closed_intervals: List[Tuple[float, float]] = []
+        closed_labels: List[str] = []
         open_intervals: List[Tuple[float, float]] = []
-        date_token = r"(?:(?:\d{1,2}(?:st|nd|rd|th)?\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[,.\s/-]+(?:19|20)\d{2}|\d{1,2}[/-](?:19|20)\d{2}|(?:19|20)\d{2})"
-        end_token = rf"(?:{date_token}|(?:till\s+)?(?:present|current(?:\s+date)?|now|date|ongoing))"
+        open_labels: List[str] = []
+        training_months = 0.0
+
+        date_token = (
+            r"(?:(?:\d{1,2}(?:st|nd|rd|th)?\s+)?"
+            r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[,.\s'/-]+(?:19|20)?\d{2}"
+            r"|\d{1,2}[/-](?:19|20)\d{2}"
+            r"|(?:19|20)\d{2})"
+        )
+        end_token = rf"(?:{date_token}|(?:up\s+till|till\s+(?:date|now)|present|current(?:\s+date)?|now|ongoing))"
         range_re = re.compile(rf"({date_token})\s*(?:-|to|till)\s*({end_token})", re.IGNORECASE)
 
-        for line in clean.splitlines():
-            line_stripped = line.strip()
-            if not line_stripped or EDUCATION_LINE_RE.search(line_stripped):
+        for raw_line in lines:
+            line = " ".join(raw_line.split()).strip()
+            if not line:
                 continue
-            for start_str, end_str in range_re.findall(line_stripped):
+
+            is_edu = bool(EDUCATION_LINE_RE.search(line))
+            is_non_work = bool(NON_WORK_DURATION_RE.search(line))
+            has_work_ctx = bool(WORK_CONTEXT_RE.search(line))
+
+            # Explicit "X years Y months"
+            if not is_non_work:
+                for yrs_s, mos_s in ym_re.findall(line):
+                    val = float(yrs_s) + float(mos_s) / 12.0
+                    if 0 < val < 40 and val > explicit_best:
+                        explicit_best = val
+                        explicit_evidence = f"{yrs_s} yr {mos_s} mo (stated)"
+
+            # Explicit "X+ yrs experience" (skip "part time" / pure training)
+            if not is_non_work:
+                for match in exp_after_re.finditer(line):
+                    val = float(match.group(1))
+                    if 0 < val < 40 and val > explicit_best:
+                        explicit_best = val
+                        explicit_evidence = f"{match.group(1)}+ yrs (stated)"
+
+                for match in exp_before_re.finditer(line):
+                    val = float(match.group(1))
+                    if 0 < val < 40 and val > explicit_best:
+                        explicit_best = val
+                        explicit_evidence = f"{match.group(1)}+ yrs (stated)"
+
+            # "X months" ONLY counts as work exp if it has work context and is not training/course/project
+            for m_str in exp_months_re.findall(line):
+                m_val = float(m_str)
+                if 0 < m_val < 120:
+                    if is_non_work or not has_work_ctx:
+                        training_months = max(training_months, m_val)
+                    else:
+                        yr_val = m_val / 12.0
+                        if yr_val > explicit_best:
+                            explicit_best = yr_val
+                            explicit_evidence = f"{int(m_val)} mo (stated)"
+
+            # Work date ranges — skip education lines, training lines, and OS/software version years
+            if is_edu or is_non_work:
+                continue
+            sanitized = SOFTWARE_YEAR_RE.sub(" ", line)
+            for start_str, end_str in range_re.findall(sanitized):
                 s = _parse_month_year(start_str)
                 e = _parse_month_year(end_str)
-                if s is not None and e is not None and s <= e and (e - s) < 35:
+                if s is not None and e is not None and 1985 <= s <= _current_year_float() and s <= e and (e - s) < 35:
+                    label = f"{start_str.strip()}–{end_str.strip()}"
                     if _is_open_ended_token(end_str):
                         open_intervals.append((s, e))
+                        open_labels.append(label)
                     else:
                         closed_intervals.append((s, e))
+                        closed_labels.append(label)
 
         closed_yrs = _merge_interval_years(closed_intervals)
         open_yrs = _merge_interval_years(closed_intervals + open_intervals)
 
-        if explicit_yrs > 0 or month_yrs > 0:
-            best = max(explicit_yrs, month_yrs, closed_yrs)
-        else:
-            best = max(closed_yrs, open_yrs)
+        if explicit_best > 0:
+            if closed_yrs > explicit_best + 0.5:
+                return round(min(closed_yrs, 40.0), 1), f"Date range ({closed_labels[0]})"
+            return round(min(explicit_best, 40.0), 1), explicit_evidence
 
-        return round(min(best, 40.0), 1)
+        if closed_yrs > 0:
+            return round(min(closed_yrs, 40.0), 1), f"Date range ({closed_labels[0]})"
+
+        if open_yrs > 0:
+            return round(min(open_yrs, 40.0), 1), f"From {open_labels[0]} (est.)"
+
+        if training_months > 0:
+            return 0.0, f"Fresher ({int(training_months)} mo training/project)"
+
+        if re.search(r"\b(?:fresher|entry[- ]?level|recent\s+graduate)\b", clean, re.IGNORECASE):
+            return 0.0, "Fresher / Entry Level"
+
+        return 0.0, "Not stated"
     except Exception as e:
-        print(f"Error in extract_experience: {e}")
-        return 0.0
+        print(f"Error in extract_experience_details: {e}")
+        return 0.0, "Not stated"
+
+
+def extract_experience(text: str) -> float:
+    """Estimate years of professional experience while filtering education/training noise."""
+    yrs, _ = extract_experience_details(text)
+    return yrs
 
 
 def _clean_doc_text(text: str) -> str:
@@ -692,10 +771,12 @@ def build_resume_index(texts: List[str], metadata: List[Dict[str, Any]]) -> Dict
     for source, info in resume_data.items():
         full_text = info["full_text"].strip()
         info["skills"] = extract_skills(full_text)
-        info["experience"] = extract_experience(full_text)
+        exp_yrs, exp_ev = extract_experience_details(full_text)
+        info["experience"] = exp_yrs
+        info["experience_evidence"] = exp_ev
         preview = " ".join(full_text.split())
         info["preview"] = preview[:260] + ("..." if len(preview) > 260 else "")
-        # Cap retained text per candidate to keep RAM small on 25+ resume batches
+        # Cap retained text per candidate to keep RAM small on large batches
         info["full_text"] = full_text[:20000]
 
     return resume_data
@@ -866,6 +947,7 @@ def retrieve(
                     "matched_skills": matched_skills,
                     "missing_skills": missing_skills,
                     "candidate_experience": round(candidate_years, 1),
+                    "experience_evidence": info.get("experience_evidence", "Not stated"),
                     "required_experience": round(target_years, 1),
                     "lacking_experience": lacking_experience,
                     "skill_match_pct": skill_pct,
