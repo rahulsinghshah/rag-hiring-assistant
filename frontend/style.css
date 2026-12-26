@@ -90,8 +90,10 @@ body {
     font-family: var(--font-serif);
     font-size: 1.05rem;
     font-weight: 700;
-    display: grid;
-    place-items: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
     letter-spacing: 0.02em;
 }
 
@@ -138,7 +140,15 @@ body {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    white-space: nowrap;
     transition: all 0.16s ease;
+}
+
+.mode-btn svg,
+.nav-action-btn svg,
+.brief-title svg,
+.view-btn svg {
+    flex-shrink: 0;
 }
 
 .mode-btn:hover {
@@ -199,6 +209,7 @@ body {
     padding: 7px 12px;
     border-radius: 8px;
     cursor: pointer;
+    white-space: nowrap;
     transition: all 0.15s ease;
 }
 
@@ -250,13 +261,10 @@ body {
 /* Left Sticky Sidebar */
 .sidebar {
     position: sticky;
-    top: 84px;
+    top: 82px;
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    max-height: calc(100vh - 104px);
-    overflow-y: auto;
-    padding-right: 2px;
+    gap: 14px;
 }
 
 .sidebar::-webkit-scrollbar {
@@ -1295,6 +1303,8 @@ input[type="file"] {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-width: 0;
+    flex: 1;
 }
 
 .cand-btns {
@@ -1497,6 +1507,16 @@ input[type="file"] {
 }
 
 /* Responsive */
+@media (max-width: 1120px) {
+    .topbar-inner {
+        padding: 0 16px;
+        gap: 10px;
+    }
+    .status-dot-pill {
+        display: none;
+    }
+}
+
 @media (max-width: 1024px) {
     .workspace {
         grid-template-columns: 1fr;
